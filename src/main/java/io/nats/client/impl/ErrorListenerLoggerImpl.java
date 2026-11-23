@@ -1,4 +1,4 @@
-// Copyright 2021 The NATS Authors
+// Copyright 2021-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at:
@@ -14,6 +14,7 @@
 package io.nats.client.impl;
 
 import io.nats.client.*;
+import io.nats.client.support.Encoding;
 import io.nats.client.support.Status;
 
 import java.util.logging.Logger;
@@ -101,5 +102,21 @@ public class ErrorListenerLoggerImpl implements ErrorListener {
     @Override
     public void socketWriteTimeout(Connection conn) {
         LOGGER.severe(() -> supplyMessage("socketWriteTimeout", conn, null, null));
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    public void serverRejected(Connection conn, String server, String reason) {
+        LOGGER.warning(() -> supplyMessage("serverRejected", conn, null, null, "Server: ", server, "Reason: ", reason));
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    public void discoveredServerSkipped(Connection conn, String entry, String reason) {
+        LOGGER.warning(() -> supplyMessage("discoveredServerSkipped", conn, null, null, "Entry: ", Encoding.quote(entry), "Reason: ", reason));
     }
 }

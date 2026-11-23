@@ -4,8 +4,8 @@
 
 ### A [Java](http://java.com) client for the [NATS messaging system](https://nats.io).
 
-![2.26.4](https://img.shields.io/badge/Current_Release-2.26.4-27AAE0?style=for-the-badge)
-![2.26.5](https://img.shields.io/badge/Current_Snapshot-2.26.5--SNAPSHOT-27AAE0?style=for-the-badge)
+![2.27.0](https://img.shields.io/badge/Current_Release-2.27.0-27AAE0?style=for-the-badge)
+![2.27.1](https://img.shields.io/badge/Current_Snapshot-2.27.1--SNAPSHOT-27AAE0?style=for-the-badge)
 
 [![Build Main Badge](https://github.com/nats-io/nats.java/actions/workflows/build-main.yml/badge.svg?event=push)](https://github.com/nats-io/nats.java/actions/workflows/build-main.yml)
 [![Coverage Status](https://coveralls.io/repos/github/nats-io/nats.java/badge.svg?branch=main)](https://coveralls.io/github/nats-io/nats.java?branch=main)
@@ -21,6 +21,7 @@
 1. The [**Java Nats Examples**](https://github.com/nats-io/java-nats-examples) GitHub repo, a collection of simple use case examples.
 
 ## Table of Contents
+* [Important](#important)
 * [Client and Orbit](#client-and-orbit)
 * [Simplification](#simplification)
 * [Consumer Info Calls](#consumer-info-calls)
@@ -39,6 +40,14 @@
 * [Building From Source](#building-from-source)
 * [Examples](#examples)
 * [License](#license)
+
+## Important
+
+**2.27.0 Changes to secure connection behavior**
+
+TLS hostname verification is on by default: a connection to a server whose certificate does not name the host in the url now fails. See [Version 2.27.0 Hostname Verification On By Default](#version-2270-hostname-verification-on-by-default) for who is affected and how to opt out.
+
+The servers a cluster advertises are listed, verified over TLS and reconnected to by new rules, TLS 1.2 is the floor on every connection, and url passwords are hidden from events and errors. See [Version 2.27.0 TLS Discovery and Reconnect](#version-2270-tls-discovery-and-reconnect) and the full notes in [RELEASE_NOTES_ADR40.md](RELEASE_NOTES_ADR40.md).
 
 ## Client and Orbit
 
@@ -204,6 +213,44 @@ rather than shrinking the general `executor`.
 
 ## Recent Version Notes
 
+### Version 2.27.0 Hostname Verification On By Default
+
+Starting with 2.27.0, the client checks that the certificate a server presents was issued for the host in the url you connect with. Before 2.27.0 it did not: any certificate your trust store accepted was accepted for any host, and `opentls` accepted any certificate at all. The check applies to every TLS connection, including `opentls`, and to servers the client discovers from the cluster, not only the ones in your options.
+
+When the certificate does not name the host, the connection fails and the error names the host it was looking for, for example `No subject alternative names matching IP address 10.0.0.5 found`.
+
+You are not affected if you do not use TLS, or if you connect by a name, such as `tls://nats.example.com:4222`, and the certificate was issued for that name. This is the normal case with a certificate from a public or private CA.
+
+You are affected if:
+
+1. You connect by ip address, such as `tls://10.0.0.5:4222`, and the certificate does not list that ip address as a subject alternative name. Certificates issued for a hostname usually do not.
+2. You connect by a name the certificate does not carry: a load balancer or proxy address, an internal alias, or a Kubernetes service name, in front of servers whose certificate names something else.
+3. You use `opentls` or a trust-all context against a certificate that does not name the host you connect with. The common case is development against a self-signed certificate for `localhost` while connecting by `127.0.0.1`, or the other way round.
+4. Your cluster advertises its servers by ip address and each server has its own certificate for its own name. Reconnects to the advertised ips are checked against the name you connected with.
+5. You supply your own `SSLContext`. The check applies to it too, unless your trust manager is an `X509ExtendedTrustManager`, which is left to do its own identity check.
+
+To check a certificate, list its subject alternative names and compare them with the host in your url:
+
+```
+openssl x509 -in server.pem -noout -ext subjectAltName
+```
+
+If you are affected, set `tlsServerName` on the options builder, or the `io.nats.client.tls.server.name` property, to a name the certificates carry, connect by a name the certificate carries, or reissue the certificate with the names and ip addresses you connect with. For a cluster that advertises ips, set `client_advertise` on the servers so they advertise hostnames instead.
+
+To keep the old behavior, call `tlsVerifyHostname(false)` on the options builder, or set the property `io.nats.client.tls.verify.hostname=false`. This removes the proof that the server is the one named in the url, so treat it as a development setting, not a fix. The full rules are in [TLS configuration](docs/TLS_CONFIGURATION.md).
+
+### Version 2.27.0 TLS Discovery and Reconnect
+
+The same release changes what the client does with the servers a cluster advertises in `connect_urls`, and how it reconnects. The full list, with the behavior before and after each change and the option that restores the old one, is in [RELEASE_NOTES_ADR40.md](RELEASE_NOTES_ADR40.md). The ones most likely to reach you:
+
+1. A discovered server is a `host:port` entry dialed with the transport and the TLS of the server that reported it. A custom `ServerPool` receives `host:port` only and takes the scheme from the `origin` argument.
+2. If you connect by ip address to a cluster that advertises ip addresses, set `tlsVerifyDiscoveredByIp()` or `tlsServerName`; without one of them the discovered servers are skipped and reported, and there is no failover.
+3. `maxReconnects` now holds during an outage in which the servers keep naming each other; before, the reconnect went on without end.
+4. The addresses of one hostname share one connection timeout per attempt; before, each address had its own.
+5. TLS 1.2 is the floor on every connection; a server that offers only TLS 1.0 or 1.1 fails.
+6. Events, errors and trace lines no longer carry url passwords; `getConnectedUrlRedacted()` gives the hidden form.
+7. `ignoreAuthErrorAbort()` keeps reconnecting after repeated authorization errors; off by default, which is the old behavior.
+
 ### Version 2.26.0 Advanced Request Behavior
 
 This release adds an opt-in connection option, `advancedRequestBehavior`, that surfaces *why* a request
@@ -325,9 +372,9 @@ See [Building From Source](#building-from-source) for details on building the li
 
 ### Downloading the Jar
 
-You can download the latest jar at [jnats-2.26.4.jar](https://search.maven.org/remotecontent?filepath=io/nats/jnats/2.26.4/jnats-2.26.4.jar).
+You can download the latest jar at [jnats-2.27.0.jar](https://search.maven.org/remotecontent?filepath=io/nats/jnats/2.27.0/jnats-2.27.0.jar).
 
-The examples are available at [jnats-2.26.4-examples.jar](https://search.maven.org/remotecontent?filepath=io/nats/jnats/2.26.4/jnats-2.26.4-examples.jar).
+The examples are available at [jnats-2.27.0-examples.jar](https://search.maven.org/remotecontent?filepath=io/nats/jnats/2.27.0/jnats-2.27.0-examples.jar).
 
 ### Using Gradle
 
@@ -335,7 +382,7 @@ The NATS client is available in the Maven central repository, and can be importe
 
 ```groovy
 dependencies {
-    implementation 'io.nats:jnats:2.26.4'
+    implementation 'io.nats:jnats:2.27.0'
 }
 ```
 
@@ -361,7 +408,7 @@ repositories {
 }
 
 dependencies {
-   implementation 'io.nats:jnats:2.26.5-SNAPSHOT'
+   implementation 'io.nats:jnats:2.27.1-SNAPSHOT'
 }
 ```
 
@@ -373,7 +420,7 @@ The NATS client is available on the Maven Central Repository and can be imported
 <dependency>
     <groupId>io.nats</groupId>
     <artifactId>jnats</artifactId>
-    <version>2.26.4</version>
+    <version>2.27.0</version>
 </dependency>
 ```
 
@@ -407,19 +454,22 @@ If you need a snapshot version, you must enable snapshots and change your depend
 <dependency>
     <groupId>io.nats</groupId>
     <artifactId>jnats</artifactId>
-    <version>2.26.5-SNAPSHOT</version>
+    <version>2.27.1-SNAPSHOT</version>
 </dependency>
 ```
 
 ### Integration with GraalVM
 
-To include this library with a GraalVM project, you must use configure these `initialize-at-run-time` classes. 
-* `--initialize-at-run-time=java.security.SecureRandom`.
+On GraalVM for JDK 21 and later, a native image of an application that uses this library builds without any `initialize-at-run-time` configuration: 
+the two classes of the library that hold a `SecureRandom`, `io.nats.client.support.RandomUtils` and `io.nats.client.NUID`, 
+are initialized at run time by default, so their seeds are not fixed into the image. 
+Measured with GraalVM CE 21.0.2 and jnats 2.26.4, building a static image: 
+with no flags the build succeeds and three processes started from the same binary get three different NUIDs. 
+The build also succeeds with the two flags that state the intent explicitly:
 * `--initialize-at-run-time=io.nats.client.support.RandomUtils`
 * `--initialize-at-run-time=io.nats.client.NUID`
 
-These will instruct GraalVM to initialize specified classes at runtime so that these instances don't have fixed seeds. 
-GraalVM won't compile without these parameters.
+Do not pass `--initialize-at-run-time=java.security.SecureRandom` on GraalVM for JDK 21 or later. The JDK's own classes initialize `SecureRandom` during the image build, so that flag fails the build with `Classes that should be initialized at run time got initialized during image building: java.security.SecureRandom`, and marking the JDK class that triggered it for run time is refused as well. Releases before GraalVM for JDK 21 used all three flags, the `SecureRandom` one included.
 
 For a much more thorough discussion of the subject, please visit the [nats-graalvm-example](https://github.com/YunaBraska/nats-graalvm-example) repository 
 made by one of our contributors. There is a detailed demonstration for creating an efficient NATS client with GraalVM.
@@ -581,6 +631,7 @@ assertEquals(8000, o.getMaxMessagesInOutgoingQueue());
 | reconnect.max                     | Configure maxReconnects.                                                             |
 | reconnect.jitter                  | Configure reconnectJitter.                                                           |
 | reconnect.jitter.tls              | Configure reconnectJitterTls.                                                        |
+| ignore.auth.error.abort           | Keep reconnecting after repeated authorization errors instead of closing             |
 | pedantic                          | Configure pedantic.                                                                  |
 | verbose                           | Configure verbose.                                                                   |
 | noecho                            | Configure noEcho.                                                                    |
@@ -618,6 +669,8 @@ assertEquals(8000, o.getMaxMessagesInOutgoingQueue());
 | credential.path                   | Property used to set the path to a credentials file to be used in a FileAuthHandler  |
 | tls.first                         | Property used to set TLS Handshake First behavior                                    |
 | tls.verify.hostname               | Property used to set tls hostname verification, on by default; false turns it off    |
+| tls.server.name                   | Property used to set the TLS server name of every server, verified and sent as SNI   |
+| tls.verify.discovered.by.ip       | Verify a discovered ip address against its address; connect to one that has no name   |
 | use.timeout.exception             | Instruct the client to throw TimeoutException instead of CancellationException       |
 | advanced.request.behavior         | Surface a specific RequestFailureException (reason, status, last error) on no reply |
 | use.dispatcher.with.executor      | Instruct dispatchers to dispatch all messages as a task                              |
@@ -704,6 +757,8 @@ When options are built, the SSLContext will be accepted or created in the follow
 2. If `keyStore` is provided, an SSLContext will be created using all custom properties. If not supplied, the tls algorithm is `SunX509`
 3. If `opentls` is true or any of the bootstrap servers has `opentls` as their scheme, a generic SSLContext will be created that **"trusts all certs"**. Asking for both, by setting `secure` and `opentls`, or with a bootstrap list that mixes `opentls` with `tls` or `wss`, is rejected; see [TLS configuration](docs/TLS_CONFIGURATION.md).
 4. If `secure` is true or any of the bootstrap servers has `tls` or `wss` as their scheme, the `javax.net.ssl.SSLContext.getDefault()` will be used.
+
+When the options end up with an SSLContext by any of these routes, a bootstrap server with the `ws` scheme is rejected when the options are built, because a `ws` connection is never upgraded to TLS. Use `wss` for that server. A server the cluster advertises in `connect_urls` is dialed the way the server that advertised it was dialed, with the same transport and the same TLS; an entry that carries a scheme of its own, `ws://` or any other, is skipped and reported through the error listener's `discoveredServerSkipped`. A `ws` server a custom `ServerPool` hands out is skipped when the pool hands it out, reported through `serverRejected`, and handed back to the pool; see [TLS configuration](docs/TLS_CONFIGURATION.md).
 
 ### Publishing
 
@@ -1082,7 +1137,7 @@ You can, however, set the Deliver Policy which will be used to start the subscri
 
 ## Connection Security
 
-NATS supports TLS 1.2. The server can be configured to verify client certificates or not. Depending on this setting, the client has several options.
+NATS supports TLS 1.2 and TLS 1.3. The client negotiates TLS 1.3 where the server and the JVM support it, and never below TLS 1.2, whatever the SSLContext. The server can be configured to verify client certificates or not. Depending on this setting, the client has several options.
 
 1. The Java library allows the use of the tls:// protocol in its urls. This setting expects a default SSLContext to be set. You can set this default context using System properties, or in code. For example, you could run the Publish example using:
 
@@ -1117,7 +1172,7 @@ NATS supports TLS 1.2. The server can be configured to verify client certificate
     Connection nc = Nats.connect(options);
     ```
 
-In every case the client checks that the certificate the server presents is issued for the server name the connection was made with: the hostname in the url, or the ip address when the url has one, which the certificate must then carry as a subject alternative name. This is on by default, including with `opentls`. `tlsVerifyHostname(false)` on the builder, or the `io.nats.client.tls.verify.hostname=false` property, turns it off; see [TLS configuration](docs/TLS_CONFIGURATION.md).
+In every case the client checks that the certificate the server presents is issued for the server name the connection was made with: the hostname in the url, or the ip address when the url has one, which the certificate must then carry as a subject alternative name. This is on by default, including with `opentls`. `tlsServerName(name)` on the builder, or the `io.nats.client.tls.server.name` property, sets one name for every server instead, for servers reached by ip address or by a name their certificates do not carry; it asks for TLS on its own. A server the cluster advertises by ip address is checked against the hostname inherited from the server that reported it, over any number of hops; one with no name to inherit is skipped unless `tlsVerifyDiscoveredByIp()` is set. `tlsVerifyHostname(false)` on the builder, or the `io.nats.client.tls.verify.hostname=false` property, turns the check off as the last resort; see [TLS configuration](docs/TLS_CONFIGURATION.md).
 
 If you want to try out these techniques, take a look at the [README.md](src/examples/java/io/nats/examples/README.md) for instructions.
 
@@ -1144,21 +1199,22 @@ However, the java client also needs a keystore and truststore.jks files for crea
 ### TLS client versus server checks
 
 When creating a connection, client TLS behavior is set while creating options.
-The client assumes TLS is requested if there is an SSLContext instance in the options. 
-There are two ways one exists:
-1. The user directly supplied one 
-2. A default one was created since one was not supplied, but a supplied server url has a secure protocol such as `tls`, `wss` or `opentls`
+The client assumes TLS is requested if there is an SSLContext instance in the options. There are two ways one exists:
+1. The user directly supplied one, or supplied the keystore and truststore it is built from
+2. A default one was created because `secure()`, `tlsFirst()` or `tlsServerName()` was called, or because a supplied server url has a secure protocol such as `tls`, `wss` or `opentls`
 
-If there is a mismatch, an IOException will be thrown while connecting.
+If there is a mismatch, an IOException will be thrown while connecting and the next server is tried, since a single server can be misconfigured. The options decide for every server of a connection, so when every server of one round over the server list fails with the mismatch, retrying cannot help: the connection is closed without reconnecting, and the initial connect throws.
 
 | server config | client options    | result                                       |
 |---------------|-------------------|----------------------------------------------|
-| required      | tls not requested | mismatch, "SSL required by server."          | 
-| available     | tls not requested | ok                                           |    
-| neither       | tls not requested | ok                                           |   
+| required      | tls not requested | mismatch, "SSL required by server."          |
+| available     | tls not requested | ok                                           |
+| neither       | tls not requested | ok                                           |
 | required      | tls requested     | ok                                           |
 | available     | tls requested     | ok                                           |
-| neither       | tls requested     | mismatch, "SSL connection wanted by client." |     
+| neither       | tls requested     | mismatch, "SSL connection wanted by client." |
+
+With TLS after INFO the server's first INFO arrives in plaintext. Its `connect_urls` and lame duck flag are not used; discovered servers come from the INFOs received inside TLS, the first of which nats-server 2.12 and later send right after the first PONG, and the client waits for that one before reporting connected. See [TLS configuration](docs/TLS_CONFIGURATION.md), section 9, including what this means against servers before 2.12.
 
 
 ### TLS Handshake First
@@ -1598,7 +1654,7 @@ and the example jar is in `build/libs`
 Once the Uber jar is built, you can run a class with a main using it's fully qualified class name. As an example:
 
 ```bash
-java -cp build/libs/java-nats-2.26.5-SNAPSHOT-uber.jar io.nats.examples.NatsSub
+java -cp build/libs/java-nats-2.27.1-SNAPSHOT-uber.jar io.nats.examples.NatsSub
 ```
 
 ## License

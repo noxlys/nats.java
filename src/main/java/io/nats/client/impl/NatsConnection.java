@@ -63,6 +63,20 @@ class NatsConnection implements Connection {
 
     protected CompletableFuture<DataPort> dataPortFuture;
     protected DataPort dataPort;
+    // the data port of an attempt in progress, from its connect until the attempt ends, so that close() can end it
+    private volatile DataPort attemptDataPort;
+    // the TLS mismatch the current attempt failed with, null when it did not; see upgradeToSecureIfNeeded
+    private volatile String attemptTlsMismatch;
+    // true while the INFO read in plaintext before a TLS upgrade is handled; see readInitialInfo and handleInfo
+    private volatile boolean infoBeforeTlsUpgrade;
+    // why the last connection attempt failed, the cause of the exception a failed connect throws; see tryToConnect
+    private volatile Throwable connectFailure;
+    // the reason a discovered ip address is skipped under TLS when it has no name to verify against; see handleInfo
+    static final String DISCOVERED_IP_HAS_NO_NAME = "the server is an ip address with no name to verify its certificate against, learned through a server given as an ip address; set tlsServerName to the name the certificates carry, or tlsVerifyDiscoveredByIp to verify it against its address";
+    // bytes read past the INFO line, handed to the reader when it starts; see readInitialInfo
+    private byte[] infoTrailingBytes;
+    // completed by the first INFO the reader handles while an attempt waits for the INFO that follows the first PONG
+    private volatile CompletableFuture<Void> infoAfterPong;
     protected NatsUri currentServer;
     protected NatsUri connectingServer;
     protected NatsUri lastServer;
@@ -242,36 +256,76 @@ class NatsConnection implements Connection {
         long start = NatsSystemClock.nanoTime();
 
         this.lastError.set(null);
+        this.connectFailure = null;
 
         timeTraceLogger.trace("starting connect loop");
 
         Set<NatsUri> failList = new HashSet<>();
         boolean keepGoing = true;
-        NatsUri first = null;
+        String tlsMismatch = null;               // the mismatch of the last attempt that failed with one
+        boolean everyAttemptTlsMismatch = true;  // false once an attempt failed for another reason
+        Set<NatsUri> pass = new HashSet<>();    // the servers tried in this one pass over the pool
         NatsUri cur;
+        // A rejected server, mapped to the count of usable servers handed out when it was last supplied.
+        // The pool is told to drop a rejected server; if it supplies one again with nothing usable in between, it has nothing else.
+        Map<NatsUri, Long> rejected = new HashMap<>();
+        long usableCount = 0;
         while (keepGoing && (cur = serverPool.peekNextServer()) != null) {
-            if (first == null) {
-                first = cur;
+            String rejection = rejectionReason(cur);
+            if (rejection != null) {
+                serverPool.nextServer(); // b/c we only peeked, and the pool must have handed it out before it is told
+                Long usableAtLastRejection = rejected.put(cur, usableCount);
+                if (usableAtLastRejection == null) {
+                    rejectServer(cur, rejection);
+                    failList.add(cur);
+                }
+                else if (usableAtLastRejection == usableCount) {
+                    break; // the pool kept a rejected server and handed out nothing usable since it last supplied it
+                }
+                continue; // before first is set: a rejected server must not end the pass
             }
-            else if (cur.equals(first)) {
-                break;  // connect only goes through loop once
+            usableCount++;
+            if (!pass.add(cur)) {
+                // a server tried in this pass came back: connect only goes through the pool once. The pass ends on any
+                // server returning, not only on its first one, which may have left the pool by then
+                break;
             }
             serverPool.nextServer(); // b/c we only peeked.
 
             // let server pool resolve hostnames, then loop through resolved
-            List<NatsUri> resolvedList = resolveHost(cur);
+            List<NatsUri> resolvedList;
+            try {
+                resolvedList = resolveHostBounded(cur);
+            }
+            catch (IOException e) {
+                if (isClosed()) {
+                    break; // closed while the lookup ran, or before it could start
+                }
+                // ADR-40, connection timeout: a lookup that fails, runs out of time or cannot be started is a failed
+                // attempt of this server, reported and counted as one and never a TLS mismatch; the server joins the
+                // fail list below. Nothing was dialed, so the attempt has no status events
+                processException(e);
+                connectFailure = e;
+                everyAttemptTlsMismatch = false;
+                resolvedList = Collections.emptyList();
+            }
+            // ADR-40, connection timeout: a name that resolves to several addresses is one attempt, and the
+            // addresses share its budget, so every address gets the same deadline
+            long attemptStart = NatsSystemClock.nanoTime();
             for (NatsUri resolved : resolvedList) {
                 if (isClosed()) {
                     keepGoing = false;
                     break;
                 }
                 connectError.set(null); // new on each attempt
+                connectFailure = null;
+                attemptTlsMismatch = null;
 
                 timeTraceLogger.trace("setting status to connecting");
                 updateStatus(Status.CONNECTING, resolved, cur);
 
-                timeTraceLogger.trace("trying to connect to %s", cur);
-                tryToConnect(cur, resolved, NatsSystemClock.nanoTime());
+                timeTraceLogger.trace("trying to connect to %s", cur.toRedactedString());
+                tryToConnect(cur, resolved, attemptStart);
 
                 if (isConnected()) {
                     serverPool.connectSucceeded(cur);
@@ -287,6 +341,13 @@ class NatsConnection implements Connection {
                 if (this.isAuthenticationError(err)) {
                     this.serverAuthErrors.put(resolved, err);
                 }
+
+                if (attemptTlsMismatch == null) {
+                    everyAttemptTlsMismatch = false;
+                }
+                else {
+                    tlsMismatch = attemptTlsMismatch;
+                }
             }
 
             if (!isConnected() && !isClosed()) {
@@ -296,6 +357,13 @@ class NatsConnection implements Connection {
         }
 
         if (!isConnected() && !isClosed()) {
+            if (tlsMismatch != null && everyAttemptTlsMismatch) {
+                // One round over the whole server list, and every attempt failed with the TLS mismatch between the
+                // options and the server. The options are the same for every server, so retrying cannot help.
+                timeTraceLogger.trace("every server failed with a TLS mismatch, closing");
+                close();
+                throw new IOException(tlsMismatch + " Every server of the connection failed with this TLS mismatch, so the connection was closed without retrying: " + redacted(failList));
+            }
             if (reconnectOnConnect) {
                 timeTraceLogger.trace("trying to reconnect on connect");
                 reconnectImpl(); // call the impl here otherwise the tryingToConnect guard will block the behavior
@@ -308,7 +376,9 @@ class NatsConnection implements Connection {
                 if (this.isAuthenticationError(err)) {
                     throw new AuthenticationException("Authentication error connecting to NATS server: " + err);
                 }
-                throw new IOException("Unable to connect to NATS servers: " + failList);
+                Throwable cause = connectFailure; // the last attempt's failure, or null when it ended without one
+                connectFailure = null;
+                throw new IOException("Unable to connect to NATS servers: " + redacted(failList), cause);
             }
         }
         else if (trace) {
@@ -470,35 +540,79 @@ class NatsConnection implements Connection {
 
     protected void reconnectImplConnect() throws InterruptedException {
         int totalRounds = 0;
-        NatsUri first = null;
+        int roundAttempts = 0;                  // attempts made in the current round over the pool
+        boolean roundAllTlsMismatch = true;     // false once an attempt of the round failed for another reason
+        Set<NatsUri> round = new HashSet<>();   // the servers handed out in the current round over the pool
         NatsUri cur;
+        // see connect: a rejected server, mapped to the count of usable servers handed out when it was last supplied
+        Map<NatsUri, Long> rejected = new HashMap<>();
+        long usableCount = 0;
         while ((cur = serverPool.nextServer()) != null) {
-            if (first == null) {
-                first = cur;
+            String rejection = rejectionReason(cur);
+            if (rejection != null) {
+                Long usableAtLastRejection = rejected.put(cur, usableCount);
+                if (usableAtLastRejection == null) {
+                    rejectServer(cur, rejection);
+                }
+                else if (usableAtLastRejection == usableCount) {
+                    return; // the pool kept a rejected server and handed out nothing usable since it last supplied it
+                }
+                continue; // before first is set and before the delay: a rejected server is not an attempt
+            }
+            usableCount++;
+            if (round.isEmpty()) {
                 if (options.reconnectDelayBehavior() == Options.ReconnectDelayBehavior.BeforeAllRounds) {
                     invokeReconnectDelayHandler(0);
                 }
             }
-            else if (first.equals(cur)) {
-                // went around the pool an entire time
+            else if (round.contains(cur)) {
+                // went around the pool an entire time: a server handed out in this round came back. The round ends on
+                // any server returning, not only on its first one, so the wait between rounds holds when that server
+                // left the pool through its attempt limit or an INFO that pruned it (ADR-40, reconnect process)
+                if (roundAttempts > 0 && roundAllTlsMismatch) {
+                    // every server failed with the TLS mismatch between the options and the server,
+                    // retrying cannot help; the caller closes the connection
+                    return;
+                }
+                roundAttempts = 0;
+                roundAllTlsMismatch = true;
+                round.clear();
                 invokeReconnectDelayHandler(++totalRounds);
             }
+            round.add(cur);
 
             // let server list provider resolve hostnames
             // then loop through resolved
-            List<NatsUri> resolvedList = resolveHost(cur);
+            List<NatsUri> resolvedList;
+            try {
+                resolvedList = resolveHostBounded(cur);
+            }
+            catch (IOException e) {
+                if (isClosed()) {
+                    return; // closed while the lookup ran, or before it could start
+                }
+                // a failed lookup is a failed attempt of this server, see connectImpl; it counts toward the round
+                processException(e);
+                connectFailure = e;
+                roundAttempts++;
+                roundAllTlsMismatch = false;
+                resolvedList = Collections.emptyList();
+            }
+            long attemptStart = NatsSystemClock.nanoTime(); // one budget for all the addresses of the name, see connectImpl
             for (NatsUri resolved : resolvedList) {
                 if (isClosed()) {
                     return;
                 }
                 connectError.set(null); // reset on each loop
+                connectFailure = null;
+                attemptTlsMismatch = null;
                 if (isDisconnectingOrClosed() || this.isClosing()) {
                     return;
                 }
                 updateStatus(Status.RECONNECTING, resolved, cur);
 
-                timeTraceLogger.trace("reconnecting to server %s", cur);
-                tryToConnect(cur, resolved, NatsSystemClock.nanoTime());
+                timeTraceLogger.trace("reconnecting to server %s", cur.toRedactedString());
+                tryToConnect(cur, resolved, attemptStart);
 
                 if (isConnected()) {
                     serverPool.connectSucceeded(cur);
@@ -508,10 +622,19 @@ class NatsConnection implements Connection {
 
                 String err = connectError.get();
                 if (this.isAuthenticationError(err)) {
-                    if (err.equals(this.serverAuthErrors.get(resolved))) {
+                    // ADR-40, authorization violation: the client may stop reconnecting after repeated authorization
+                    // errors, and the user must be able to switch that off. The second identical error from one server
+                    // ends the reconnect, and the caller closes; with ignoreAuthErrorAbort the reconnect goes on. An
+                    // error line before a TLS handshake fails the handshake without being parsed, so it never counts
+                    if (!options.isIgnoreAuthErrorAbort() && err.equals(this.serverAuthErrors.get(resolved))) {
                         return; // double auth error
                     }
                     serverAuthErrors.put(resolved, err);
+                }
+
+                roundAttempts++;
+                if (attemptTlsMismatch == null) {
+                    roundAllTlsMismatch = false;
                 }
             }
 
@@ -562,6 +685,24 @@ class NatsConnection implements Connection {
     // is called from reconnect and connect
     // will wait for any previous attempt to complete, using the reader.stop and
     // writer.stop
+    // A server the connection will never attempt because it cannot be used with the options: a ws:// server is
+    // a plain websocket that is never upgraded to TLS, so with an SSL context it would be reached without TLS.
+    // Both connect loops ask this when the pool hands a server out, before anything is sent to it. The bootstrap
+    // list cannot hold such a server, and a connect_urls entry never brings a scheme of its own (handleInfo), so
+    // one comes from a custom ServerPool.
+    protected String rejectionReason(NatsUri nuri) {
+        if (options.isTLSRequired() && WEBSOCKET_PROTOCOL.equals(nuri.getScheme())) {
+            return "the options require TLS and a ws:// server is never upgraded to TLS";
+        }
+        return null;
+    }
+
+    // The pool has already handed the server out. Tell it so it stops supplying the server, and report it.
+    protected void rejectServer(NatsUri nuri, String reason) {
+        serverPool.serverRejected(nuri);
+        makeCallback(() -> options.getErrorListener().serverRejected(this, nuri.toRedactedString(), reason));
+    }
+
     protected void tryToConnect(NatsUri cur, NatsUri resolved, long now) {
         clearCurrentServer();
         connectingServer = cur; // the origin of discovered servers in the initial INFO, before currentServer is set
@@ -603,7 +744,28 @@ class NatsConnection implements Connection {
 
             timeoutNanos = timeCheck(end, "connecting data port");
             DataPort newDataPort = this.options.buildDataPort();
-            newDataPort.connect(this, resolved, cur, timeoutNanos);
+            // ADR-40, connection timeout: the data port's connect, which covers the TCP connect, a wss TLS handshake,
+            // the WebSocket upgrade and the name resolution of the non-resolving modes, runs on the executor under
+            // the attempt's remaining time. At the deadline the attempt fails and the port is force-closed, which
+            // also unblocks a handshake or upgrade that hangs. close() force-closes the port of an attempt in progress
+            attemptDataPort = newDataPort;
+            long portTimeoutNanos = timeoutNanos;
+            Future<?> portConnect = executor.submit(() -> {
+                newDataPort.connect(this, resolved, cur, portTimeoutNanos);
+                return null;
+            });
+            try {
+                portConnect.get(timeoutNanos, TimeUnit.NANOSECONDS);
+            }
+            catch (TimeoutException e) {
+                portConnect.cancel(true);
+                forceCloseQuietly(newDataPort);
+                throw new TimeoutException("connection timed out");
+            }
+            catch (ExecutionException e) {
+                forceCloseQuietly(newDataPort);
+                throw e.getCause() instanceof Exception ? (Exception) e.getCause() : e;
+            }
 
             // Notify any threads waiting on the sockets
             this.dataPort = newDataPort;
@@ -617,9 +779,13 @@ class NatsConnection implements Connection {
             // Since it is submitted as an async task, the future
             // will be aware of any exception thrown, and the future.get()
             // will throw an ExecutionException which is handled futher down
+            // ---
+            // TLS after INFO: the INFO is read in plaintext and the TLS upgrade follows.
+            // ADR-40 limits what that INFO may do, see readInitialInfo and handleInfo.
+            boolean tlsAfterInfo = options.isTLSRequired() && !options.isTlsFirst() && !resolved.isWebsocket();
             Callable<Object> connectTask = () -> {
                 if (!options.isTlsFirst()) {
-                    readInitialInfo();
+                    readInitialInfo(tlsAfterInfo);
                     checkVersionRequirements();
                 }
                 long start = NatsSystemClock.nanoTime();
@@ -631,7 +797,7 @@ class NatsConnection implements Connection {
                         ((double) (NatsSystemClock.nanoTime() - start)) / NANOS_PER_SECOND);
                 }
                 if (options.isTlsFirst()) {
-                    readInitialInfo();
+                    readInitialInfo(false);
                     checkVersionRequirements();
                 }
                 return null;
@@ -648,18 +814,49 @@ class NatsConnection implements Connection {
 
             // start the reader and writer after we secured the connection, if necessary
             timeCheck(end, "starting reader");
+            this.reader.preload(infoTrailingBytes); // bytes read past the INFO line, if any, are parsed first
+            infoTrailingBytes = null;
             this.reader.start(this.dataPortFuture);
             timeCheck(end, "starting writer");
             this.writer.start(this.dataPortFuture);
 
+            // ADR-40, TLS: a failure another thread recorded during the upgrade or the INFO ends the attempt before
+            // CONNECT, and with it any credential, is written
+            throwIfAttemptFailed();
             timeCheck(end, "sending connect message");
             this.sendConnect(resolved);
 
             timeoutNanos = timeCheck(end, "sending initial ping");
+            // ADR-40, sources of discovered servers: on TLS after INFO the discovered servers come from the INFOs
+            // received inside TLS. nats-server 2.12 and later answer the first PING with PONG followed by such an
+            // INFO, so wait for it before reporting connected, on a timer of its own. Before 2.12 that INFO comes
+            // only when the cluster changes, so there is nothing to wait for.
+            boolean waitForInfoAfterPong = tlsAfterInfo && !options.isIgnoreDiscoveredServers()
+                && getServerInfo().isSameOrNewerThanVersion("2.12.0");
+            CompletableFuture<Void> waitingFor = waitForInfoAfterPong ? new CompletableFuture<>() : null;
+            this.infoAfterPong = waitingFor;
             Future<Boolean> pongFuture = sendPing();
+
+            // a failure that landed before the PING was queued, such as the server closing after a -ERR, ends the
+            // attempt now; one that lands later answers the PING through handleCommunicationIssue
+            throwIfAttemptFailed();
 
             if (pongFuture != null) {
                 pongFuture.get(timeoutNanos, TimeUnit.NANOSECONDS);
+            }
+
+            if (waitingFor != null) {
+                long waitStart = NatsSystemClock.nanoTime();
+                try {
+                    waitingFor.get(options.getConnectionTimeout().toNanos(), TimeUnit.NANOSECONDS);
+                }
+                catch (TimeoutException e) {
+                    // report connected without it; the INFO is applied when it arrives
+                }
+                finally {
+                    this.infoAfterPong = null;
+                    end += NatsSystemClock.nanoTime() - waitStart; // the wait does not count against the attempt
+                }
             }
 
             if (pingTask == null) {
@@ -707,6 +904,14 @@ class NatsConnection implements Connection {
         }
         catch (Exception exp) {
             processException(exp);
+            // the connect task's own failure, unwrapped from the ExecutionException of its future, is the cause of the
+            // exception a failed connect throws. When the server sent an error during the attempt, that error is the
+            // failure and the read error that followed it is the cause (ADR-40, malformed input: a -ERR after which
+            // the server closed the connection fails the attempt with the server's error)
+            Throwable failure = exp instanceof ExecutionException && exp.getCause() != null ? exp.getCause() : exp;
+            String serverError = connectError.get();
+            connectFailure = serverError == null ? failure
+                : new IOException("The server ended the attempt with an error: " + Encoding.quote(serverError), failure);
             try {
                 // allow force reconnect since this is pretty exceptional,
                 // a connection failure while trying to connect
@@ -718,6 +923,7 @@ class NatsConnection implements Connection {
             }
         }
         finally {
+            attemptDataPort = null;
             statusLock.lock();
             try {
                 this.connecting = false;
@@ -726,6 +932,29 @@ class NatsConnection implements Connection {
             finally {
                 statusLock.unlock();
             }
+        }
+    }
+
+    // the failure another thread recorded for the attempt in progress, through handleCommunicationIssue, thrown so
+    // that the attempt ends where it is checked
+    private void throwIfAttemptFailed() throws Exception {
+        statusLock.lock();
+        try {
+            if (this.exceptionDuringConnectChange != null) {
+                throw this.exceptionDuringConnectChange;
+            }
+        }
+        finally {
+            statusLock.unlock();
+        }
+    }
+
+    private static void forceCloseQuietly(DataPort port) {
+        try {
+            port.forceClose();
+        }
+        catch (IOException ignore) {
+            // the port is being abandoned
         }
     }
 
@@ -760,15 +989,21 @@ class NatsConnection implements Connection {
                 // required  | isTLSRequired()     | ok
                 // available | isTLSRequired()     | ok
                 // neither   | isTLSRequired()     | mismatch
+                // A mismatch fails the attempt and the next server is tried, since a single server can be
+                // misconfigured. The options decide TLS for every server, so once every server of one round
+                // over the list has failed with the mismatch, retrying cannot help and the connect and
+                // reconnect loops close the connection instead. See connectImpl and reconnectImplConnect.
                 ServerInfo serverInfo = getServerInfo();
                 if (options.isTLSRequired()) {
                     if (!serverInfo.isTLSRequired() && !serverInfo.isTLSAvailable()) {
-                        throw new IOException("SSL connection wanted by client.");
+                        attemptTlsMismatch = "SSL connection wanted by client.";
+                        throw new IOException(attemptTlsMismatch);
                     }
                     dataPort.upgradeToSecure();
                 }
                 else if (serverInfo.isTLSRequired()) {
-                    throw new IOException("SSL required by server.");
+                    attemptTlsMismatch = "SSL required by server.";
+                    throw new IOException(attemptTlsMismatch);
                 }
             }
         }
@@ -781,6 +1016,18 @@ class NatsConnection implements Connection {
         try {
             if (this.connecting || this.disconnecting || this.status == Status.CLOSED || this.isDraining()) {
                 this.exceptionDuringConnectChange = io;
+                CompletableFuture<Void> waitingFor = infoAfterPong;
+                if (waitingFor != null) {
+                    waitingFor.completeExceptionally(io); // the connection was lost during the wait, the attempt fails
+                }
+                if (this.connecting) {
+                    // the attempt's PING is answered by this failure: the attempt ends now, with the failure, instead
+                    // of waiting out its budget for a PONG that cannot come (ADR-40, a -ERR after which the server
+                    // closed the connection fails the attempt with the server's error)
+                    for (CompletableFuture<Boolean> pong : pongQueue) {
+                        pong.completeExceptionally(io);
+                    }
+                }
                 return;
             }
         }
@@ -948,6 +1195,7 @@ class NatsConnection implements Connection {
 
         callbackExecutor = null;
         executor = null;
+        lookups.clear(); // a lookup still running removes nothing and nobody waits for it
         connectExecutor = null;
         readerExecutor = null;
         writerExecutor = null;
@@ -1014,6 +1262,12 @@ class NatsConnection implements Connection {
         }
         catch (IOException ex) {
             processException(ex);
+        }
+
+        // an attempt in progress holds its own port until it completes; closing it ends the attempt
+        DataPort attempt = attemptDataPort;
+        if (attempt != null && attempt != dataPort) {
+            forceCloseQuietly(attempt);
         }
         cleanUpPongQueue();
 
@@ -1683,8 +1937,7 @@ class NatsConnection implements Connection {
             ServerInfo info = this.serverInfo.get();
             // This is changed - we used to use info.isAuthRequired(), but are changing it to
             // better match older versions of the server. It may change again in the future.
-            CharBuffer connectOptions = options.buildProtocolConnectOptionsString(
-                nuri.toString(), true, info.getNonce());
+            CharBuffer connectOptions = options.buildProtocolConnectOptionsString(nuri, true, info.getNonce());
             ByteArrayBuilder bab =
                 new ByteArrayBuilder(OP_CONNECT_SP_LEN + connectOptions.limit(), UTF_8)
                     .append(CONNECT_SP_BYTES).append(connectOptions);
@@ -1820,11 +2073,19 @@ class NatsConnection implements Connection {
         }
     }
 
-    protected void readInitialInfo() throws IOException {
+    /**
+     * Read the INFO line the server sends first and handle it.
+     * @param tlsUpgradeFollows true when the INFO is read in plaintext and a TLS upgrade follows. ADR-40 then limits
+     *                          what the INFO may do, see {@link #handleInfo(String)}, and bytes received after the
+     *                          INFO line fail the attempt as a TLS handshake failure instead of being acted on.
+     * @throws IOException when the INFO cannot be read
+     */
+    protected void readInitialInfo(boolean tlsUpgradeFollows) throws IOException {
         byte[] readBuffer = new byte[options.getBufferSize()];
         ByteBuffer protocolBuffer = ByteBuffer.allocate(options.getBufferSize());
         boolean gotCRLF = false;
         boolean gotCR = false;
+        byte[] trailingBytes = null; // bytes that arrived after the INFO line in the same read
 
         while (!gotCRLF) {
             int read = this.dataPort.read(readBuffer, 0, readBuffer.length);
@@ -1841,10 +2102,9 @@ class NatsConnection implements Connection {
                     if (b != LF) {
                         throw new IOException("Missed LF after CR waiting for INFO.");
                     }
-                    else if (i < read) {
-                        throw new IOException("Read past initial info message.");
+                    if (i < read) {
+                        trailingBytes = Arrays.copyOfRange(readBuffer, i, read);
                     }
-
                     gotCRLF = true;
                     break;
                 }
@@ -1876,23 +2136,106 @@ class NatsConnection implements Connection {
             throw new IOException("Received non-info initial message.");
         }
 
-        handleInfo(infoJson);
+        if (trailingBytes != null && tlsUpgradeFollows) {
+            // ADR-40, standard TLS: the client must not act on any byte received after the INFO line when a TLS
+            // upgrade follows. Fail the attempt at once, as a TLS handshake failure that quotes the server's line
+            // as untrusted text.
+            throw new IOException("TLS handshake failed, the server sent data after INFO and before the handshake. Untrusted text from the server: " + quoteUntrusted(trailingBytes));
+        }
+
+        infoBeforeTlsUpgrade = tlsUpgradeFollows;
+        try {
+            handleInfo(infoJson);
+        }
+        finally {
+            infoBeforeTlsUpgrade = false;
+        }
+        infoTrailingBytes = trailingBytes; // on a plaintext connection, or inside TLS first, the reader parses them
+    }
+
+    /**
+     * Quote the first line of text received from a server that is not yet trusted, see
+     * {@link Encoding#quoteFirstLine(byte[])}.
+     */
+    static String quoteUntrusted(byte[] bytes) {
+        return Encoding.quoteFirstLine(bytes);
     }
 
     protected void handleInfo(String infoJson) {
-        ServerInfo serverInfo = new ServerInfo(infoJson);
+        ServerInfo serverInfo;
+        try {
+            serverInfo = new ServerInfo(infoJson);
+        }
+        catch (IllegalArgumentException e) {
+            // ADR-40, malformed input: on an established connection an INFO that does not parse is skipped and
+            // reported, and the connection stays up. During an attempt it fails the attempt, as every error inside an
+            // attempt does: the exception goes up through readInitialInfo, or through the reader's parse error
+            Status status = this.status;
+            if (status == Status.CONNECTING || status == Status.RECONNECTING) {
+                throw e;
+            }
+            processException(new IllegalArgumentException("An INFO from the server does not parse and was skipped: " + Encoding.quote(infoJson), e));
+            return;
+        }
         this.serverInfo.set(serverInfo);
 
-        List<String> urls = this.serverInfo.get().getConnectURLs();
+        if (infoBeforeTlsUpgrade) {
+            // ADR-40, sources of discovered servers: the INFO read in plaintext before a TLS upgrade serves this
+            // attempt only, for its nonce, limits, version and tls flags. Its connect_urls and its lame duck flag
+            // are not used, whether the handshake then succeeds or fails. Discovered servers come from the INFOs
+            // received inside TLS, the first of which nats-server 2.12 and later send after the first PONG.
+            return;
+        }
+
+        List<String> urls = serverInfo.getConnectURLs();
         if (!urls.isEmpty()) {
+            // ADR-40, the form of a connect_urls entry: the pool is handed host:port entries only, so a custom pool is
+            // covered as well. User info is dropped. An entry that carries a scheme, that does not parse as host:port,
+            // or whose port is out of range is skipped and reported; the other entries are still used. A connection
+            // that ignores discovered servers is not told about entries it would not use; the pool still receives the
+            // list, since a custom pool honors that option itself
+            boolean report = !options.isIgnoreDiscoveredServers();
             NatsUri origin = currentServer == null ? connectingServer : currentServer;
-            if (serverPool.acceptDiscoveredUrls(urls, origin)) {
-                processConnectionEvent(Events.DISCOVERED_SERVERS, urls.toString());
+            // ADR-40, the TLS name of a discovered server: under TLS with the name check on, a discovered ip address
+            // is verified against the name it inherits from the server that reported it, over any number of hops.
+            // When there is no name to inherit, and neither tlsServerName nor tlsVerifyDiscoveredByIp is set, the
+            // client must not connect to it over TLS: the entry is skipped and reported, naming the two settings
+            boolean ipNeedsName = options.isTLSRequired() && options.isTlsVerifyHostname()
+                && options.getTlsServerName() == null && !options.isTlsVerifyDiscoveredByIp()
+                && (origin == null || origin.tlsHostToInherit() == null);
+            List<String> hostPorts = new ArrayList<>(urls.size());
+            for (String entry : urls) {
+                String hostPort;
+                String reason;
+                try {
+                    hostPort = NatsUri.discoveredHostPort(entry);
+                    reason = ipNeedsName && NatsUri.isIpAddress(hostPort.substring(0, hostPort.lastIndexOf(':')))
+                        ? DISCOVERED_IP_HAS_NO_NAME : null;
+                }
+                catch (URISyntaxException e) {
+                    hostPort = null;
+                    reason = e.getReason();
+                }
+                if (reason == null) {
+                    hostPorts.add(hostPort);
+                }
+                else if (report) {
+                    String why = reason;
+                    makeCallback(() -> options.getErrorListener().discoveredServerSkipped(this, entry, why));
+                }
+            }
+            if (serverPool.acceptDiscoveredUrls(hostPorts, origin)) {
+                processConnectionEvent(Events.DISCOVERED_SERVERS, hostPorts.toString());
             }
         }
 
         if (serverInfo.isLameDuckMode()) {
             processConnectionEvent(Events.LAME_DUCK, uriDetail(currentServer));
+        }
+
+        CompletableFuture<Void> waitingFor = infoAfterPong;
+        if (waitingFor != null) {
+            waitingFor.complete(null); // the attempt waited for this INFO, it can report connected now
         }
     }
 
@@ -2022,18 +2365,31 @@ class NatsConnection implements Connection {
         makeCallback(() -> elc.call(this, options.getErrorListener()));
     }
 
+    // The detail of an event names servers with their credentials hidden, as every error and trace line does:
+    // a listener or a log must not receive the password of the url.
     protected String uriDetail(NatsUri uri) {
-        return uri == null ? null : uri.toString();
+        return uri == null ? null : uri.toRedactedString();
     }
 
     protected String uriDetail(NatsUri uri, NatsUri hostOrlast) {
         if (uri != null) {
             if (hostOrlast == null || uri.equals(hostOrlast)) {
-                return uri.toString();
+                return uri.toRedactedString();
             }
-            return uri + " [" + hostOrlast + "]";
+            return uri.toRedactedString() + " [" + hostOrlast.toRedactedString() + "]";
         }
-        return hostOrlast == null ? null : hostOrlast.toString();
+        return hostOrlast == null ? null : hostOrlast.toRedactedString();
+    }
+
+    protected static String redacted(Collection<NatsUri> uris) {
+        StringBuilder sb = new StringBuilder("[");
+        for (NatsUri uri : uris) {
+            if (sb.length() > 1) {
+                sb.append(", ");
+            }
+            sb.append(uri.toRedactedString());
+        }
+        return sb.append(']').toString();
     }
 
     protected void processConnectionEvent(Events type, String uriDetails) {
@@ -2121,6 +2477,55 @@ class NatsConnection implements Connection {
         return serverPool.getServerList();
     }
 
+    // the name lookups in flight, one per server: a lookup the connection gave up on stays here until it returns, and
+    // a later attempt for the same server waits on it instead of starting another. See resolveHostBounded
+    private final ConcurrentHashMap<NatsUri, Future<List<NatsUri>>> lookups = new ConcurrentHashMap<>();
+
+    // ADR-40, connection timeout: the name lookup is outside the attempt's budget and bounded by a timer of its own,
+    // the connection timeout. InetAddress has no timeout and ignores interrupts, so the lookup runs on the executor,
+    // and a lookup that does not finish in time, that fails or that cannot be started throws: the callers count it as
+    // a failed attempt of that server, instead of holding the connect or the reconnect for as long as the resolver
+    // takes. The lookup itself goes on: it keeps its executor thread until the resolver returns, and it stays in
+    // lookups until then, so the next attempt for the same server, in the next round, waits on it with a timer of its
+    // own rather than submitting another. One thread per unresolved server, not one per round; the entry leaves the
+    // map when the lookup completes, however it completes
+    protected List<NatsUri> resolveHostBounded(NatsUri nuri) throws InterruptedException, IOException {
+        if (nuri.hostIsIpAddress() || nuri.isWebsocket() || !options.hostnameResolveMode().resolve) {
+            return resolveHost(nuri); // no lookup here: the data port resolves, under the attempt's budget
+        }
+        Future<List<NatsUri>> lookup;
+        try {
+            lookup = lookups.computeIfAbsent(nuri, server -> {
+                CompletableFuture<List<NatsUri>> result = new CompletableFuture<>();
+                executor.submit(() -> {
+                    try {
+                        result.complete(resolveHost(server));
+                    }
+                    catch (Throwable t) {
+                        result.completeExceptionally(t);
+                    }
+                    finally {
+                        lookups.remove(server, result);
+                    }
+                });
+                return result;
+            });
+        }
+        catch (RuntimeException e) {
+            // rejected by the executor, or the executor is gone because the connection closed; nothing was mapped
+            throw new IOException("The name lookup of " + nuri.getHost() + " could not be started", e);
+        }
+        try {
+            return lookup.get(options.getConnectionTimeout().toNanos(), TimeUnit.NANOSECONDS);
+        }
+        catch (TimeoutException e) {
+            throw new IOException("The name lookup of " + nuri.getHost() + " did not finish within the connection timeout", e);
+        }
+        catch (ExecutionException e) {
+            throw new IOException("The name lookup of " + nuri.getHost() + " failed", e.getCause());
+        }
+    }
+
     protected List<NatsUri> resolveHost(NatsUri nuri) {
         // 1. If the nuri host is not already an ip address
         //      -and- the nuri is not for websocket
@@ -2167,6 +2572,16 @@ class NatsConnection implements Connection {
     @Nullable
     public String getConnectedUrl() {
         return currentServer == null ? null : currentServer.toString();
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    @Nullable
+    public String getConnectedUrlRedacted() {
+        NatsUri current = currentServer;
+        return current == null ? null : current.toRedactedString();
     }
 
     /**
@@ -2335,7 +2750,8 @@ class NatsConnection implements Connection {
             if (dur != null) {
                 currentWaitNanos = dur.toNanos();
                 dur = serverPool.hasSecureServer() ? options.getReconnectJitterTls() : options.getReconnectJitter();
-                if (dur != null) {
+                if (dur != null && dur.toNanos() > 0) {
+                    // a jitter of zero means no jitter; nextLong rejects a bound of zero
                     currentWaitNanos += ThreadLocalRandom.current().nextLong(dur.toNanos());
                 }
             }
@@ -2509,6 +2925,8 @@ class NatsConnection implements Connection {
         return tracker;
     }
 
+    // The errors that count toward the authorization abort; the javadoc of Options.Builder.ignoreAuthErrorAbort names
+    // them, so a change here changes that sentence too
     protected boolean isAuthenticationError(String err) {
         if (err == null) {
             return false;

@@ -15,27 +15,41 @@ package io.nats.client.impl;
 
 import io.nats.client.*;
 import io.nats.client.ConnectionListener.Events;
+import io.nats.client.support.NatsUri;
 import io.nats.client.support.ssl.ExpiringClientCertUtil;
 import io.nats.client.support.ssl.ExpiringComponents;
+import io.nats.client.support.ssl.SniTestServer;
 import io.nats.client.support.ssl.SslTestingHelper;
 import io.nats.client.utils.CloseOnUpgradeAttempt;
 import io.nats.client.utils.ResourceUtils;
 import io.nats.client.utils.TestBase;
+import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLException;
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.NoSuchAlgorithmException;
 import java.security.cert.CertificateException;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.Date;
+import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.nats.client.Options.PROP_SSL_CONTEXT_FACTORY_CLASS;
@@ -88,6 +102,46 @@ public class TLSConnectTests extends TestBase {
             .maxReconnects(0)
             .sslContextFactory(new SSLContextFactoryForTesting())
             .build();
+    }
+
+    @Test
+    public void testTlsProtocolsAtOrAbove12() {
+        assertArrayEquals(new String[]{"TLSv1.2", "TLSv1.3"},
+            SocketDataPort.tlsProtocolsAtOrAbove12(new String[]{"SSLv2Hello", "SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"}));
+        assertArrayEquals(new String[]{}, SocketDataPort.tlsProtocolsAtOrAbove12(new String[]{"TLSv1", "TLSv1.1"}));
+        assertArrayEquals(new String[]{"TLSv1.3"}, SocketDataPort.tlsProtocolsAtOrAbove12(new String[]{"TLSv1.3"}));
+    }
+
+    /** records the protocol the handshake negotiated and the protocols the socket enabled */
+    public static class ProtocolRecordingDataPort extends SocketDataPort {
+        static volatile String negotiated;
+        static volatile String[] enabled;
+
+        @Override
+        public void upgradeToSecure() throws IOException {
+            super.upgradeToSecure();
+            javax.net.ssl.SSLSocket sslSocket = (javax.net.ssl.SSLSocket) socket;
+            negotiated = sslSocket.getSession().getProtocol();
+            enabled = sslSocket.getSSLParameters().getProtocols();
+        }
+    }
+
+    @Test
+    public void testBuiltContextNegotiatesTls13AndEnablesNothingBelow12() throws Exception {
+        // ADR-40, TLS versions: a context the client builds offers TLS 1.3, which nats-server negotiates, and the
+        // socket enables TLS 1.2 and above only. Before, built contexts were created for TLSv1.2 and offered no 1.3
+        try (NatsTestServer ts = new NatsTestServer("src/test/resources/tls.conf", false)) {
+            Options options = new Options.Builder(createTestOptionsViaProperties(ts.getURI()))
+                .dataPortType(ProtocolRecordingDataPort.class.getName())
+                .build();
+            assertCanConnectAndPubSub(options);
+            assertEquals("TLSv1.3", ProtocolRecordingDataPort.negotiated);
+            List<String> enabled = Arrays.asList(ProtocolRecordingDataPort.enabled);
+            assertTrue(enabled.contains("TLSv1.2") && enabled.contains("TLSv1.3"), enabled.toString());
+            for (String protocol : enabled) {
+                assertTrue(protocol.equals("TLSv1.2") || protocol.equals("TLSv1.3"), protocol);
+            }
+        }
     }
 
     @Test
@@ -343,6 +397,381 @@ public class TLSConnectTests extends TestBase {
     }
 
     @Test
+    public void testTlsMismatchWithEveryServerClosesWithoutRetrying() throws Exception {
+        // The options decide whether the client uses TLS, for every server of the connection. When every server of
+        // one round over the list fails with a TLS mismatch, retrying cannot help: the connect closes the connection
+        // and throws, without reconnecting on connect.
+        try (NatsTestServer tls = new NatsTestServer("src/test/resources/tls.conf", false);
+             NatsTestServer tls2 = new NatsTestServer("src/test/resources/tls.conf", false);
+             NatsTestServer plain = new NatsTestServer();
+             NatsTestServer plain2 = new NatsTestServer()) {
+            // the servers require TLS, the options have no context
+            _testTlsMismatchWithEveryServer(new Options.Builder(), tls, tls2, "SSL required by server.");
+            // the servers have no TLS, the options have a context
+            _testTlsMismatchWithEveryServer(new Options.Builder().sslContext(SslTestingHelper.createTestSSLContext()), plain, plain2, "SSL connection wanted by client.");
+        }
+    }
+
+    private static void _testTlsMismatchWithEveryServer(Options.Builder builder, NatsTestServer s1, NatsTestServer s2, String mismatch) {
+        ListenerForTesting listener = new ListenerForTesting();
+        Options options = builder
+            .servers(new String[]{s1.getURI(), s2.getURI()})
+            .noRandomize()
+            .maxReconnects(3)
+            .reconnectWait(Duration.ofSeconds(1))
+            .connectionListener(listener)
+            .errorListener(listener)
+            .build();
+
+        long start = System.nanoTime();
+        IOException e = assertThrows(IOException.class, () -> Nats.connectReconnectOnConnect(options));
+        long elapsedMillis = (System.nanoTime() - start) / 1_000_000;
+        assertTrue(e.getMessage().startsWith(mismatch), e.getMessage());
+        assertTrue(elapsedMillis < 1000, "closed after one round, not after a reconnect wait: " + elapsedMillis + " ms");
+        // one attempt per server and no reconnect round
+        assertEquals(2, countMismatches(listener, mismatch), listener.getExceptions().toString());
+    }
+
+    private static long countMismatches(ListenerForTesting listener, String mismatch) {
+        return listener.getExceptions().stream().filter(x -> String.valueOf(x.getMessage()).contains(mismatch)).count();
+    }
+
+    @Test
+    public void testTlsMismatchWithOneServerDoesNotStopTheConnect() throws Exception {
+        // A single server can be misconfigured. A mismatch with it fails that attempt and the next server is tried.
+        try (NatsTestServer tls = new NatsTestServer("src/test/resources/tls.conf", false);
+             NatsTestServer plain = new NatsTestServer()) {
+            // no context: the server that requires TLS is passed over, the plain one is reached
+            ListenerForTesting listener = new ListenerForTesting();
+            Options options = new Options.Builder()
+                .servers(new String[]{tls.getURI(), plain.getURI()})
+                .noRandomize()
+                .maxReconnects(0)
+                .errorListener(listener)
+                .build();
+            try (Connection nc = standardConnectionWait(Nats.connect(options))) {
+                assertEquals(plain.getNatsPort(), options.createURIForServer(nc.getConnectedUrl()).getPort());
+            }
+            assertEquals(1, countMismatches(listener, "SSL required by server."), listener.getExceptions().toString());
+
+            // a context: the plain server is passed over, the one with TLS is reached
+            listener = new ListenerForTesting();
+            options = new Options.Builder()
+                .servers(new String[]{plain.getURI(), tls.getURI()})
+                .noRandomize()
+                .maxReconnects(0)
+                .sslContext(SslTestingHelper.createTestSSLContext())
+                .errorListener(listener)
+                .build();
+            try (Connection nc = standardConnectionWait(Nats.connect(options))) {
+                assertEquals(tls.getNatsPort(), options.createURIForServer(nc.getConnectedUrl()).getPort());
+            }
+            assertEquals(1, countMismatches(listener, "SSL connection wanted by client."), listener.getExceptions().toString());
+        }
+    }
+
+    @Test
+    public void testTlsMismatchNextToAnUnreachableServerKeepsReconnecting() throws Exception {
+        // An unreachable server is not a mismatch, it may come back: the round is not conclusive and the normal
+        // reconnect rules apply, so the reconnect budget is used before the connection closes.
+        ListenerForTesting listener = new ListenerForTesting();
+        try (NatsTestServer tls = new NatsTestServer("src/test/resources/tls.conf", false)) {
+            Options options = new Options.Builder()
+                .servers(new String[]{tls.getURI(), "nats://localhost:" + NatsTestServer.nextPort()})
+                .noRandomize()
+                .maxReconnects(1)
+                .reconnectWait(Duration.ofMillis(100))
+                .connectionListener(listener)
+                .errorListener(listener)
+                .build();
+            listener.prepForStatusChange(Events.CLOSED);
+            Connection nc = Nats.connectReconnectOnConnect(options); // does not throw: the budget is used, then the connection closes
+            assertTrue(listener.waitForStatusChange(5, TimeUnit.SECONDS));
+            assertEquals(Connection.Status.CLOSED, nc.getStatus());
+            // the initial round and at least one reconnect round reached the server that requires TLS
+            assertTrue(countMismatches(listener, "SSL required by server.") >= 2, listener.getExceptions().toString());
+        }
+    }
+
+    @Test
+    public void testServerStartsRequiringTlsClientHasNoContextClosesOnReconnect() throws Exception {
+        // A connected client without an SSL context meets a server that requires TLS on reconnect. The pool has that
+        // one server, so one attempt is a full round: the reconnect stops and the connection is closed, however many
+        // reconnects remain.
+        ListenerForTesting listener = new ListenerForTesting();
+        try (NatsTestServer ts = new NatsTestServer()) {
+            Options options = new Options.Builder()
+                .server(ts.getURI())
+                .maxReconnects(10)
+                .reconnectWait(Duration.ofMillis(100))
+                .connectionListener(listener)
+                .errorListener(listener)
+                .build();
+            assertFalse(options.isTLSRequired());
+            ProxyConnection conn = new ProxyConnection(options, SERVER_UNCHANGED);
+            conn.connect(false);
+            standardConnectionWait(conn);
+
+            conn.serverType = SERVER_CLAIMS_TLS_REQUIRED;
+            listener.prepForStatusChange(Events.CLOSED);
+            conn.forceReconnect();
+            assertTrue(listener.waitForStatusChange(5, TimeUnit.SECONDS));
+            assertEquals(Connection.Status.CLOSED, conn.getStatus());
+            List<Exception> exceptions = listener.getExceptions();
+            long attempts = exceptions.stream().filter(x -> String.valueOf(x.getMessage()).contains("SSL required by server")).count();
+            assertEquals(1, attempts, exceptions.toString());
+        }
+    }
+
+    // A connection that remembers what it knew at the moment it reported connected.
+    static class InfoCountingConnection extends ProxyConnection {
+        volatile int infosHandledAtConnected = -1;
+        volatile Collection<String> serversAtConnected;
+
+        InfoCountingConnection(Options options) throws Exception {
+            super(options, SERVER_UNCHANGED);
+        }
+
+        @Override
+        protected void updateStatus(Status newStatus, String uriDetail) {
+            if (newStatus == Status.CONNECTED) {
+                infosHandledAtConnected = infosHandled;
+                serversAtConnected = getServers();
+            }
+            super.updateStatus(newStatus, uriDetail);
+        }
+    }
+
+    private static final String CLUSTER_TLS_CONF = "src/test/resources/cluster_tls.conf";
+
+    private static String[] clusterInserts(int listenPort, int routePort) {
+        return new String[] {
+            "cluster {",
+            "name: tlsClusterName",
+            "listen: localhost:" + listenPort,
+            "routes = [",
+            "nats-route://localhost:" + routePort,
+            "]",
+            "}"
+        };
+    }
+
+    // Connects to the server with a good context and waits until it has reported the other cluster member,
+    // so that the tests that follow meet a formed cluster whose INFO carries connect_urls.
+    private static void waitForClusterToForm(NatsTestServer server) throws Exception {
+        ListenerForTesting listener = new ListenerForTesting();
+        Options options = new Options.Builder()
+            .server(server.getURI())
+            .sslContext(SslTestingHelper.createTestSSLContext())
+            .connectionListener(listener)
+            .build();
+        listener.prepForStatusChange(Events.DISCOVERED_SERVERS);
+        try (Connection nc = standardConnectionWait(Nats.connect(options))) {
+            if (nc.getServers().size() < 2) {
+                assertTrue(listener.waitForStatusChange(10, TimeUnit.SECONDS), "cluster did not form");
+            }
+        }
+    }
+
+    @Test
+    public void testPlaintextInfoIsNotUsedWhenTlsFollows() throws Exception {
+        // ADR-40: on TLS after INFO the INFO read in plaintext must not supply discovered servers, whether the
+        // handshake then succeeds or fails. Here it fails, and the pool still holds only the configured server.
+        int aPort = NatsTestServer.nextPort();
+        int bPort = NatsTestServer.nextPort();
+        int aCluster = NatsTestServer.nextPort();
+        int bCluster = NatsTestServer.nextPort();
+        try (NatsTestServer a = new NatsTestServer(CLUSTER_TLS_CONF, clusterInserts(aCluster, bCluster), aPort, false);
+             NatsTestServer b = new NatsTestServer(CLUSTER_TLS_CONF, clusterInserts(bCluster, aCluster), bPort, false)) {
+            waitForClusterToForm(a);
+
+            ListenerForTesting listener = new ListenerForTesting();
+            Options options = new Options.Builder()
+                .server(a.getURI())
+                .sslContext(SslTestingHelper.getFailContext())
+                .maxReconnects(0)
+                .connectionListener(listener)
+                .errorListener(listener)
+                .build();
+            ProxyConnection conn = new ProxyConnection(options, SERVER_UNCHANGED);
+            assertThrows(Exception.class, () -> conn.connect(false));
+
+            // one handshake failure: the other member was never learned, so it was never dialed
+            List<Exception> exceptions = listener.getExceptions();
+            long handshakeFailures = exceptions.stream().filter(e -> String.valueOf(e.getMessage()).contains("Fail mode: all certificates rejected")).count();
+            assertEquals(1, handshakeFailures, exceptions.toString());
+            assertFalse(conn.getServers().toString().contains(":" + bPort), conn.getServers().toString());
+            assertEquals(0, listener.getEventCount(Events.DISCOVERED_SERVERS));
+        }
+    }
+
+    @Test
+    public void testInfoAfterFirstPongIsWaitedForOnTlsAfterInfo() throws Exception {
+        // ADR-40: on TLS after INFO against nats-server 2.12 and later, the INFO that follows the first PONG brings
+        // the discovered servers inside TLS, and the client waits for it before it reports connected.
+        ensureRunServerInfo();
+        if (TestBase.atLeast2_12()) {
+            int aPort = NatsTestServer.nextPort();
+            int bPort = NatsTestServer.nextPort();
+            int aCluster = NatsTestServer.nextPort();
+            int bCluster = NatsTestServer.nextPort();
+            try (NatsTestServer a = new NatsTestServer(CLUSTER_TLS_CONF, clusterInserts(aCluster, bCluster), aPort, false);
+                 NatsTestServer b = new NatsTestServer(CLUSTER_TLS_CONF, clusterInserts(bCluster, aCluster), bPort, false)) {
+                waitForClusterToForm(a);
+
+                Options options = new Options.Builder()
+                    .server(a.getURI())
+                    .sslContext(SslTestingHelper.createTestSSLContext())
+                    .maxReconnects(0)
+                    .build();
+                InfoCountingConnection conn = new InfoCountingConnection(options);
+                conn.connect(false);
+                standardConnectionWait(conn);
+                assertTrue(conn.infosHandledAtConnected >= 2, "the plaintext INFO and the INFO after the first PONG, got " + conn.infosHandledAtConnected);
+                assertTrue(conn.serversAtConnected.toString().contains(":" + bPort), "discovered server known when connected was reported: " + conn.serversAtConnected);
+                closeConnection(conn, 1000);
+            }
+        }
+    }
+
+    @Test
+    public void testLameDuckInPlaintextInfoIsIgnoredWhenTlsFollows() throws Exception {
+        // ADR-40: the lame duck flag of the INFO read in plaintext before a TLS upgrade raises no event.
+        try (NatsTestServer ts = new NatsTestServer("src/test/resources/tls.conf", false)) {
+            ListenerForTesting listener = new ListenerForTesting();
+            Options options = new Options.Builder()
+                .server(ts.getURI())
+                .sslContext(SslTestingHelper.createTestSSLContext())
+                .maxReconnects(0)
+                .connectionListener(listener)
+                .build();
+            ProxyConnection conn = new ProxyConnection(options, SERVER_CLAIMS_LAME_DUCK);
+            listener.prepForStatusChange(Events.CONNECTED);
+            conn.connect(false);
+            standardConnectionWait(conn);
+            assertTrue(listener.waitForStatusChange(5, TimeUnit.SECONDS)); // callbacks are delivered in order, so any LAME_DUCK came first
+            assertEquals(0, listener.getEventCount(Events.LAME_DUCK));
+            if (TestBase.atLeast2_12(ensureRunServerInfo())) {
+                // the INFO after the first PONG arrived inside TLS before connected was reported, also from a standalone server
+                assertTrue(conn.infosHandled >= 2, "infos handled: " + conn.infosHandled);
+            }
+            closeConnection(conn, 1000);
+        }
+
+        // the same flag on a plaintext connection is acted on
+        try (NatsTestServer ts = new NatsTestServer()) {
+            ListenerForTesting listener = new ListenerForTesting();
+            Options options = new Options.Builder()
+                .server(ts.getURI())
+                .maxReconnects(0)
+                .connectionListener(listener)
+                .build();
+            ProxyConnection conn = new ProxyConnection(options, SERVER_CLAIMS_LAME_DUCK);
+            listener.prepForStatusChange(Events.LAME_DUCK);
+            conn.connect(false);
+            standardConnectionWait(conn);
+            assertTrue(listener.waitForStatusChange(5, TimeUnit.SECONDS));
+            assertEquals(1, listener.getEventCount(Events.LAME_DUCK));
+            closeConnection(conn, 1000);
+        }
+    }
+
+    @Test
+    public void testDataAfterInfoBeforeTlsUpgradeFailsAsHandshakeFailure() throws Exception {
+        // ADR-40: bytes received after the INFO line and before the TLS handshake are not acted on. The attempt
+        // fails at once as a TLS handshake failure that quotes the server's line as untrusted text.
+        String payload = "INFO {\"server_id\":\"test\",\"version\":\"2.11.0\",\"tls_required\":true}\r\n-ERR 'maximum connections exceeded'\r\n";
+        try (ServerSocket ss = InfoHandlerTests.serverThatWritesThenCloses(payload)) {
+            ListenerForTesting listener = new ListenerForTesting();
+            Options options = new Options.Builder()
+                .server("nats://localhost:" + ss.getLocalPort())
+                .sslContext(SslTestingHelper.createTestSSLContext())
+                .maxReconnects(0)
+                .errorListener(listener)
+                .build();
+            assertThrows(IOException.class, () -> Nats.connect(options));
+            List<Exception> exceptions = listener.getExceptions();
+            assertTrue(exceptions.stream().anyMatch(e -> {
+                String m = String.valueOf(e.getMessage());
+                return m.contains("TLS handshake failed") && m.contains("\"-ERR 'maximum connections exceeded'\"");
+            }), exceptions.toString());
+            assertTrue(listener.getErrors().isEmpty(), "the -ERR was not acted on: " + listener.getErrors());
+        }
+    }
+
+    // a data port whose handshake wait never confirms the handshake, and that records what it writes in plaintext
+    public static class UnconfirmedHandshakeDataPort extends SocketDataPort {
+        public static final AtomicInteger plaintextWrites = new AtomicInteger();
+        public static final AtomicReference<String> plaintext = new AtomicReference<>("");
+
+        public static void reset() {
+            plaintextWrites.set(0);
+            plaintext.set("");
+        }
+
+        @Override
+        protected void awaitHandshake(CompletableFuture<Void> handshakeCompleted, Duration timeout) throws IOException {
+            throw new IOException("TLS handshake not confirmed, by the test");
+        }
+
+        @Override
+        public void write(byte[] src, int toWrite) throws IOException {
+            if (!isSecure) {
+                plaintextWrites.incrementAndGet();
+                plaintext.accumulateAndGet(new String(src, 0, toWrite, StandardCharsets.UTF_8), String::concat);
+            }
+            super.write(src, toWrite);
+        }
+    }
+
+    @Test
+    public void testAnUnconfirmedHandshakeFailsTheAttemptBeforeConnect() throws Exception {
+        // ADR-40, TLS: when the handshake-completed notification does not arrive, the upgrade fails the attempt, and
+        // nothing is written in plaintext after INFO: no CONNECT, so no credential. Before, the failure was reported
+        // and the upgrade returned with the plaintext streams in place, and CONNECT went out on the raw socket
+        UnconfirmedHandshakeDataPort.reset();
+        try (NatsTestServer ts = new NatsTestServer("src/test/resources/tls.conf", false)) {
+            ListenerForTesting listener = new ListenerForTesting();
+            Options options = new Options.Builder()
+                .server(ts.getURI())
+                .sslContext(SslTestingHelper.createTestSSLContext())
+                .dataPortType(UnconfirmedHandshakeDataPort.class.getName())
+                .userInfo("user", "secret")
+                .maxReconnects(0)
+                .errorListener(listener)
+                .build();
+            IOException e = assertThrows(IOException.class, () -> Nats.connect(options));
+            assertTrue(String.valueOf(e.getCause()).contains("TLS handshake not confirmed"), String.valueOf(e.getCause()));
+            assertEquals(0, UnconfirmedHandshakeDataPort.plaintextWrites.get(), "written in plaintext: " + UnconfirmedHandshakeDataPort.plaintext.get());
+            assertFalse(UnconfirmedHandshakeDataPort.plaintext.get().contains("secret"));
+        }
+    }
+
+    @Test
+    public void testTlsFirstWithoutContextUsesTheDefaultContext() throws Exception {
+        if (TestBase.atLeast2_10_3(ensureRunServerInfo())) {
+            SSLContext originalDefault = SSLContext.getDefault();
+            try (NatsTestServer ts = new NatsTestServer(
+                NatsTestServer.builder()
+                    .configFilePath("src/test/resources/tls_first.conf")
+                    .skipConnectValidate())
+            ) {
+                SSLContext.setDefault(SslTestingHelper.createTestSSLContext());
+                Options options = new Options.Builder()
+                    .server(ts.getURI())
+                    .maxReconnects(0)
+                    .tlsFirst()
+                    .build();
+                assertTrue(options.isTLSRequired());
+                assertCanConnectAndPubSub(options);
+            }
+            finally {
+                SSLContext.setDefault(originalDefault);
+            }
+        }
+    }
+
+    @Test
     public void testClientSecureServerNotMismatch() {
         assertThrows(IOException.class, () -> {
             try (NatsTestServer ts = new NatsTestServer()) {
@@ -411,14 +840,22 @@ public class TLSConnectTests extends TestBase {
         assertEquals("tlsAlgorithm", factory.properties.getTlsAlgorithm());
     }
 
-    private static final int SERVER_INSECURE = 1;
-    private static final int SERVER_TLS_AVAILABLE = 2;
-    private static final int SERVER_TLS_REQUIRED = 3;
+    private static final int SERVER_UNCHANGED = 0;     // INFO passed through
+    private static final int SERVER_INSECURE = 1;      // tls_required removed from INFO
+    private static final int SERVER_TLS_AVAILABLE = 2; // tls_required turned into tls_available
+    private static final int SERVER_TLS_REQUIRED = 3;  // INFO passed through, the server itself requires TLS
+    private static final int SERVER_CLAIMS_TLS_REQUIRED = 4; // tls_required added to the INFO of a plain server
+    private static final int SERVER_CLAIMS_LAME_DUCK = 5;    // ldm added to the first INFO only
     static class ProxyConnection extends NatsConnection {
         int serverType;
+        int infosHandled;
 
         public ProxyConnection(String servers, boolean tlsFirst, ErrorListener listener, int serverType) throws Exception {
-            super(makeMiddleman(servers, tlsFirst, listener));
+            this(makeMiddleman(servers, tlsFirst, listener), serverType);
+        }
+
+        public ProxyConnection(Options options, int serverType) throws Exception {
+            super(options);
             this.serverType = serverType;
         }
 
@@ -438,11 +875,16 @@ public class TLSConnectTests extends TestBase {
 
         @Override
         protected void handleInfo(String infoJson) {
+            infosHandled++;
             switch (serverType) {
+                case SERVER_CLAIMS_LAME_DUCK:
+                    super.handleInfo(infosHandled == 1 ? infoJson.replaceFirst("\\{", "{\"ldm\":true,") : infoJson); break;
                 case SERVER_INSECURE:
                     super.handleInfo(infoJson.replace(",\"tls_required\":true", "")); break;
                 case SERVER_TLS_AVAILABLE:
                     super.handleInfo(infoJson.replace("\"tls_required\":true", "\"tls_available\":true")); break;
+                case SERVER_CLAIMS_TLS_REQUIRED:
+                    super.handleInfo(infoJson.replaceFirst("\\{", "{\"tls_required\":true,")); break;
                 default:
                     super.handleInfo(infoJson);
             }
@@ -699,6 +1141,202 @@ public class TLSConnectTests extends TestBase {
                 t = t.getCause();
             }
             return false;
+        }
+    }
+
+    // ---- a ws:// server when the options require TLS ----
+
+    private static Options.Builder tlsRequiring(int port, SniTestServer.Certificates certificates, ListenerForTesting listener) throws Exception {
+        // the certificate carries 127.0.0.1 as an ip subject alternative name, so the default hostname verification passes
+        return new Options.Builder()
+            .server("tls://127.0.0.1:" + port)
+            .sslContext(certificates.clientContext())
+            .connectionListener(listener)
+            .errorListener(listener)
+            .noRandomize()
+            .connectionTimeout(Duration.ofSeconds(2));
+    }
+
+    // a pool that hands out the given server first; it can ignore serverRejected and keep the server,
+    // and it can hold only that server
+    private static ServerPool poolWithFirst(NatsUri first, boolean keepsRejected, boolean only) {
+        return new NatsServerPool() {
+            @Override
+            public void initialize(@NonNull Options opts) {
+                super.initialize(opts);
+                listLock.lock();
+                try {
+                    if (only) {
+                        entryList.clear();
+                    }
+                    entryList.add(0, new ServerPoolEntry(first, false));
+                }
+                finally {
+                    listLock.unlock();
+                }
+            }
+
+            @Override
+            public void serverRejected(@NonNull NatsUri nuri) {
+                if (!keepsRejected) {
+                    super.serverRejected(nuri);
+                }
+            }
+        };
+    }
+
+    private static boolean rejectedAsNeverUpgraded(ListenerForTesting.ServerRejectedEvent e, String server) {
+        return e.server.equals(server) && e.reason.contains("never upgraded to TLS");
+    }
+
+    private static void assertNotReportedAsException(ListenerForTesting listener, String server) {
+        for (Exception e : listener.getExceptions()) {
+            assertFalse(e.getMessage() != null && e.getMessage().contains(server), e.toString());
+        }
+    }
+
+    @Test
+    public void testConnectUrlsEntriesWithASchemeAreSkippedAndNotDialed() throws Exception {
+        // ADR-40, the form of a connect_urls entry: an entry that carries a scheme is skipped as a whole and reported,
+        // whatever the scheme, each time an INFO carries it. It never enters the pool, so it is never dialed, with or
+        // without TLS, and it is not a rejected server. The other entries are used, and are dialed the way the server
+        // that reported them was dialed: here over TLS
+        SniTestServer.Certificates certificates = new SniTestServer.Certificates(SniTestServer.HOST, true);
+        ListenerForTesting listener = new ListenerForTesting();
+        try (ServerSocket plain = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            String hostPort = "127.0.0.1:" + plain.getLocalPort();
+            List<String> withScheme = Arrays.asList("ws://" + hostPort, "nats://" + hostPort, "tls://" + hostPort, "wss://" + hostPort);
+            try (SniTestServer second = new SniTestServer(certificates, false, withScheme, true)) {
+                List<String> entries = new ArrayList<>(withScheme);
+                entries.add("127.0.0.1:" + second.port());
+                try (SniTestServer first = new SniTestServer(certificates, false, entries, true)) {
+                    Options options = tlsRequiring(first.port(), certificates, listener)
+                        // the seed is an ip address, so a discovered ip address has no name to inherit; the certificate
+                        // carries the address, which this option verifies it against (ADR-40, the TLS name of a discovered server)
+                        .tlsVerifyDiscoveredByIp()
+                        .reconnectWait(Duration.ofMillis(50))
+                        .maxReconnects(3)
+                        .build();
+                    Connection nc = Nats.connect(options);
+                    try {
+                        nc.flush(Duration.ofSeconds(2));
+                        assertTrue(listener._eventually(2000, listener::getConnectionEvents, e -> e == Events.DISCOVERED_SERVERS));
+                        Collection<String> servers = nc.getServers();
+                        assertEquals(2, servers.size(), servers.toString());
+                        assertTrue(servers.contains("tls://127.0.0.1:" + first.port()), servers.toString());
+                        assertTrue(servers.contains("tls://127.0.0.1:" + second.port()), servers.toString());
+
+                        // one report per entry, with the entry as sent and the reason
+                        assertTrue(listener._eventually(2000, listener::getDiscoveredServerSkippedEvents, e -> e.entry.equals("wss://" + hostPort)));
+                        List<ListenerForTesting.DiscoveredServerSkippedEvent> skipped = listener.getDiscoveredServerSkippedEvents();
+                        assertEquals(withScheme.size(), skipped.size(), skipped.toString());
+                        for (String entry : withScheme) {
+                            assertTrue(skipped.stream().anyMatch(e -> e.entry.equals(entry) && e.reason.equals("the entry carries a scheme")), skipped.toString());
+                        }
+                        assertTrue(listener.getServerRejectedEvents().isEmpty(), listener.getServerRejectedEvents().toString());
+                        assertNotReportedAsException(listener, hostPort);
+
+                        // the first server goes away: the reconnect lands on the second, whose INFO carries the same entries,
+                        // which are skipped and reported again
+                        listener.prepForStatusChange(Events.RECONNECTED);
+                        first.close();
+                        assertTrue(listener.waitForStatusChange(5, TimeUnit.SECONDS));
+                        assertEquals("tls://127.0.0.1:" + second.port(), nc.getConnectedUrl());
+                        assertTrue(listener._eventually(2000, () -> Collections.singletonList(listener.getDiscoveredServerSkippedEvents().size()), n -> n == 2 * withScheme.size()));
+                        assertTrue(listener.getServerRejectedEvents().isEmpty(), listener.getServerRejectedEvents().toString());
+                        servers = nc.getServers();
+                        for (String server : servers) {
+                            assertFalse(server.contains(hostPort), servers.toString());
+                        }
+                        plain.setSoTimeout(500);
+                        assertThrows(SocketTimeoutException.class, plain::accept);
+                    }
+                    finally {
+                        nc.close();
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testPlainWebsocketServerFromThePoolIsSkipped() throws Exception {
+        // a custom ServerPool can hand the connection a ws:// server; a connect_urls entry cannot bring one, since
+        // an entry with a scheme never enters the pool. With TLS required it is skipped without being dialed,
+        // reported through serverRejected, and handed back to the pool, which drops it;
+        // the connection goes on to the next server
+        SniTestServer.Certificates certificates = new SniTestServer.Certificates(SniTestServer.HOST, true);
+        ListenerForTesting listener = new ListenerForTesting();
+        try (ServerSocket plainWs = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+             SniTestServer server = new SniTestServer(certificates, false, 0, true)) {
+            NatsUri wsUri = new NatsUri("ws://127.0.0.1:" + plainWs.getLocalPort());
+            Options options = tlsRequiring(server.port(), certificates, listener).serverPool(poolWithFirst(wsUri, false, false)).build();
+            try (Connection nc = Nats.connect(options)) {
+                nc.flush(Duration.ofSeconds(2));
+                assertEquals("tls://127.0.0.1:" + server.port(), nc.getConnectedUrl());
+                assertTrue(listener._eventually(2000, listener::getServerRejectedEvents, e -> rejectedAsNeverUpgraded(e, wsUri.toString())));
+                assertEquals(1, listener.getServerRejectedEvents().size(), listener.getServerRejectedEvents().toString());
+                assertNotReportedAsException(listener, wsUri.toString());
+                assertFalse(nc.getServers().contains(wsUri.toString()), nc.getServers().toString());
+                plainWs.setSoTimeout(500);
+                assertThrows(SocketTimeoutException.class, plainWs::accept);
+            }
+        }
+    }
+
+    @Test
+    public void testConnectEndsWhenThePoolKeepsOnlyARejectedServer() throws Exception {
+        // a pool that ignores serverRejected keeps handing the ws:// server out. With nothing usable in between,
+        // the connect ends and fails naming it, instead of spinning on the pool
+        SniTestServer.Certificates certificates = new SniTestServer.Certificates(SniTestServer.HOST, true);
+        ListenerForTesting listener = new ListenerForTesting();
+        try (ServerSocket plainWs = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            NatsUri wsUri = new NatsUri("ws://127.0.0.1:" + plainWs.getLocalPort());
+            Options options = tlsRequiring(NatsTestServer.nextPort(), certificates, listener)
+                .serverPool(poolWithFirst(wsUri, true, true))
+                .build();
+            IOException e = assertThrows(IOException.class, () -> Nats.connect(options));
+            assertTrue(e.getMessage().contains("Unable to connect"), e.getMessage());
+            assertTrue(e.getMessage().contains(wsUri.toString()), e.getMessage());
+            assertTrue(listener._eventually(2000, listener::getServerRejectedEvents, ev -> rejectedAsNeverUpgraded(ev, wsUri.toString())));
+            assertEquals(1, listener.getServerRejectedEvents().size(), listener.getServerRejectedEvents().toString());
+            plainWs.setSoTimeout(500);
+            assertThrows(SocketTimeoutException.class, plainWs::accept);
+        }
+    }
+
+    @Test
+    public void testReconnectEndsWhenThePoolKeepsOnlyARejectedServer() throws Exception {
+        // the pool keeps the ws:// server next to the TLS server. The connect lands on the TLS server with one
+        // report. When the TLS server goes away, the reconnect reports the ws:// server once more, uses up the
+        // TLS server's attempts, and ends when the pool hands the ws:// server back with nothing usable since
+        SniTestServer.Certificates certificates = new SniTestServer.Certificates(SniTestServer.HOST, true);
+        ListenerForTesting listener = new ListenerForTesting();
+        try (ServerSocket plainWs = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+             SniTestServer server = new SniTestServer(certificates, false, 0, true)) {
+            NatsUri wsUri = new NatsUri("ws://127.0.0.1:" + plainWs.getLocalPort());
+            Options options = tlsRequiring(server.port(), certificates, listener)
+                .serverPool(poolWithFirst(wsUri, true, false))
+                .reconnectWait(Duration.ofMillis(50))
+                .maxReconnects(2)
+                .build();
+            Connection nc = Nats.connect(options);
+            try {
+                nc.flush(Duration.ofSeconds(2));
+                assertEquals("tls://127.0.0.1:" + server.port(), nc.getConnectedUrl());
+                assertTrue(listener._eventually(2000, listener::getServerRejectedEvents, ev -> rejectedAsNeverUpgraded(ev, wsUri.toString())));
+                assertEquals(1, listener.getServerRejectedEvents().size(), listener.getServerRejectedEvents().toString());
+
+                listener.prepForStatusChange(Events.CLOSED);
+                server.close();
+                assertTrue(listener.waitForStatusChange(10, TimeUnit.SECONDS));
+                assertEquals(2, listener.getServerRejectedEvents().size(), listener.getServerRejectedEvents().toString());
+                plainWs.setSoTimeout(500);
+                assertThrows(SocketTimeoutException.class, plainWs::accept);
+            }
+            finally {
+                nc.close();
+            }
         }
     }
 }

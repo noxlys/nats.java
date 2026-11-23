@@ -18,12 +18,16 @@ import io.nats.NatsServerRunner;
 import io.nats.client.*;
 import io.nats.client.ConnectionListener.Events;
 import io.nats.client.api.ServerInfo;
+import io.nats.client.support.NatsUri;
 import io.nats.client.support.ssl.SslTestingHelper;
+import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 
 import java.io.IOException;
+import java.net.ServerSocket;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
@@ -383,6 +387,44 @@ public class ReconnectTests {
     }
 
     @Test
+    public void testUserInfoInAConnectUrlsEntryIsNotUsedAsCredentials() throws Exception {
+        // ADR-40, the form of a connect_urls entry: user info in an entry is dropped. The discovered server is sent
+        // the credentials used for the server that reported it, here those of the configured url, which the real
+        // server requires. Were the entry's own user info used, the server would refuse the reconnect
+        ListenerForTesting listener = new ListenerForTesting();
+        try (NatsTestServer ts = new NatsTestServer("src/test/resources/cluster_auth.conf", false)) {
+            String entry = "mallory:evilpass@localhost:" + ts.getNatsPort();
+            String customInfo = "{\"server_id\":\"myid\", \"version\":\"9.9.99\",\"connect_urls\": [\"" + entry + "\"]}";
+            NatsConnection nc;
+            Options options;
+            try (NatsServerProtocolMock mock = new NatsServerProtocolMock(null, customInfo)) {
+                options = new Options.Builder()
+                    .server("nats://rcuser:rcpass@localhost:" + mock.getPort())
+                    .connectionListener(listener)
+                    .errorListener(listener)
+                    .maxReconnects(5)
+                    .connectionTimeout(Duration.ofSeconds(5))
+                    .reconnectWait(Duration.ofMillis(100))
+                    .build();
+                nc = (NatsConnection) standardConnection(options);
+                assertEquals(mock.getPort(), options.createURIForServer(nc.getConnectedUrl()).getPort());
+                listener.prepForStatusChange(Events.RECONNECTED);
+            }
+
+            flushAndWaitLong(nc, listener);
+            assertConnected(nc);
+            URI uri = options.createURIForServer(nc.getConnectedUrl());
+            assertEquals(ts.getNatsPort(), uri.getPort());
+            assertNull(uri.getUserInfo()); // the discovered server's url carries no user info, neither the entry's nor the client's
+            assertTrue(listener.getDiscoveredServerSkippedEvents().isEmpty(), listener.getDiscoveredServerSkippedEvents().toString());
+            for (String error : listener.getErrors()) {
+                assertFalse(error.toLowerCase().contains("authorization"), error);
+            }
+            standardCloseConnection(nc);
+        }
+    }
+
+    @Test
     public void testOverflowReconnectBuffer() {
         assertThrows(IllegalStateException.class, () -> {
             Connection nc;
@@ -523,6 +565,65 @@ public class ReconnectTests {
 
         assertEquals(2 * thrashCount, nc.getStatisticsCollector().getReconnects(), "reconnect count");
         standardCloseConnection(nc);
+    }
+
+    @Test
+    public void testUrlCredentialsReachDiscoveredServers() throws Exception {
+        ListenerForTesting listener = new ListenerForTesting();
+
+        int tsPort = NatsTestServer.nextPort();
+        int ts2Port = NatsTestServer.nextPort();
+        int tsCPort = NatsTestServer.nextPort();
+        int ts2CPort = NatsTestServer.nextPort();
+
+        String[] tsInserts = {
+                "cluster {",
+                "name: testClusterName",
+                "listen: localhost:" + tsCPort,
+                "routes = [",
+                "nats-route://localhost:" + ts2CPort,
+                "]",
+                "}"
+        };
+        String[] ts2Inserts = {
+                "cluster {",
+                "name: testClusterName",
+                "listen: localhost:" + ts2CPort,
+                "routes = [",
+                "nats-route://localhost:" + tsCPort,
+                "]",
+                "}"
+        };
+
+        // Both servers require the same user and password, which the client has only in its configured url.
+        // The reconnect to the discovered server must send them; without them the authorization error
+        // would close the connection for good.
+        try ( NatsTestServer ts = new NatsTestServer("src/test/resources/cluster_auth.conf", tsInserts, tsPort, false);
+              NatsTestServer ts2 = new NatsTestServer("src/test/resources/cluster_auth.conf", ts2Inserts, ts2Port, false) ) {
+
+            Options options = new Options.Builder()
+                .server("nats://rcuser:rcpass@localhost:" + tsPort)
+                .connectionListener(listener)
+                .maxReconnects(20)
+                .reconnectWait(Duration.ofMillis(100))
+                .connectionTimeout(Duration.ofSeconds(5))
+                .noRandomize()
+                .build();
+
+            listener.prepForStatusChange(Events.DISCOVERED_SERVERS);
+            NatsConnection nc = (NatsConnection) longConnectionWait(options);
+            flushAndWaitLong(nc, listener); // the discovered server arrives through INFO
+
+            listener.prepForStatusChange(Events.RECONNECTED);
+            ts.close();
+            flushAndWaitLong(nc, listener);
+            assertConnected(nc);
+
+            URI uri = options.createURIForServer(nc.getConnectedUrl());
+            assertEquals(ts2.getNatsPort(), uri.getPort());
+            assertNull(uri.getUserInfo()); // the credentials are sent, not written into the discovered server's url
+            standardCloseConnection(nc);
+        }
     }
 
     @Test
@@ -669,6 +770,96 @@ public class ReconnectTests {
             if (type == Events.DISCONNECTED) {
                 // disconnect is called after every failed reconnect attempt.
                 incrementDisconnectedCount();
+            }
+        }
+    }
+
+    @Test
+    public void testReconnectWithZeroJitter() throws Exception {
+        // ADR-40, reconnect process: a jitter of zero means no jitter. Before, the random part was drawn with a bound
+        // of zero, which throws, and the reconnect ended with the connection stuck in RECONNECTING
+        ListenerForTesting listener = new ListenerForTesting();
+        int port = NatsTestServer.nextPort();
+        Connection nc;
+        try (NatsTestServer ts = new NatsTestServer(port, false)) {
+            Options options = new Options.Builder()
+                .server(ts.getURI())
+                .maxReconnects(-1)
+                .reconnectWait(Duration.ofMillis(20))
+                .reconnectJitter(Duration.ZERO)
+                .reconnectJitterTls(Duration.ZERO)
+                .connectionListener(listener)
+                .build();
+            nc = standardConnection(options);
+            listener.prepForStatusChange(Events.DISCONNECTED);
+        }
+        assertTrue(listener.waitForStatusChange(5, TimeUnit.SECONDS), "disconnected");
+        listener.prepForStatusChange(Events.RECONNECTED);
+        try (NatsTestServer ignored = new NatsTestServer(port, false)) {
+            assertTrue(listener.waitForStatusChange(10, TimeUnit.SECONDS), "reconnected");
+            assertConnected(nc);
+        }
+        standardCloseConnection(nc);
+    }
+
+    @Test
+    public void testReconnectWaitHoldsWhenTheRoundsFirstServerLeavesThePool() throws Exception {
+        // ADR-40, reconnect process: the wait between rounds holds across the whole reconnect. A round used to be
+        // detected by its first server coming back; once that server had left the pool, through its attempt limit or
+        // an INFO that pruned it, every attempt ran without a wait. A pool that hands out one server once and then
+        // another one for good shows it: every attempt after the first must wait.
+        // The two servers accept and close rather than being ports with no listener. An attempt to them fails on the
+        // missing INFO within milliseconds on every platform. Windows reports a refused connect only after
+        // retransmitting the SYN, so an attempt to a port with no listener there runs to the connection timeout and
+        // the window below sees no round.
+        AtomicInteger handedOut = new AtomicInteger();
+        AtomicInteger failures = new AtomicInteger();
+        AtomicInteger rounds = new AtomicInteger();
+        try (NatsTestServer ts = new NatsTestServer();
+             AcceptAndCloseListener gone = new AcceptAndCloseListener();
+             AcceptAndCloseListener stays = new AcceptAndCloseListener()) {
+            NatsUri real = new NatsUri(ts.getURI());
+            NatsUri goneUri = gone.uri();
+            NatsUri staysUri = stays.uri();
+            ServerPool pool = new NatsServerPool() {
+                private NatsUri current() {
+                    int n = handedOut.get();
+                    return n == 0 ? real : n == 1 ? goneUri : staysUri;
+                }
+
+                @Override
+                public NatsUri peekNextServer() {
+                    return current();
+                }
+
+                @Override
+                public NatsUri nextServer() {
+                    NatsUri next = current();
+                    handedOut.incrementAndGet();
+                    return next;
+                }
+
+                @Override
+                public void connectFailed(@NonNull NatsUri nuri) {
+                    failures.incrementAndGet();
+                }
+            };
+            Options options = new Options.Builder()
+                .server(ts.getURI())
+                .serverPool(pool)
+                .maxReconnects(-1)
+                .connectionTimeout(Duration.ofSeconds(1))
+                .reconnectDelayHandler(round -> {
+                    rounds.incrementAndGet();
+                    return Duration.ofMillis(100);
+                })
+                .build();
+            try (Connection nc = Nats.connect(options)) {
+                assertConnected(nc);
+                ts.close();
+                sleep(1500);
+                assertTrue(rounds.get() >= 3, "rounds " + rounds.get());
+                assertTrue(failures.get() <= rounds.get() + 2, "attempts " + failures.get() + ", rounds " + rounds.get());
             }
         }
     }
@@ -1017,6 +1208,37 @@ public class ReconnectTests {
                     assertNotEquals(connectedPort, nc.getServerInfo().getPort());
                 }
             }
+        }
+    }
+
+    // Accepts every connection and closes it at once. A connect attempt to it succeeds at the socket and then fails
+    // on the missing INFO, within milliseconds on every platform. See testReconnectWaitHoldsWhenTheRoundsFirstServerLeavesThePool
+    static class AcceptAndCloseListener implements AutoCloseable {
+        private final ServerSocket listener;
+
+        AcceptAndCloseListener() throws IOException {
+            listener = new ServerSocket(0);
+            Thread t = new Thread(() -> {
+                while (!listener.isClosed()) {
+                    try {
+                        listener.accept().close();
+                    }
+                    catch (IOException ignore) {
+                        // closed, or an accept failed; the loop condition decides
+                    }
+                }
+            }, "accept-and-close-" + listener.getLocalPort());
+            t.setDaemon(true);
+            t.start();
+        }
+
+        NatsUri uri() throws URISyntaxException {
+            return new NatsUri("nats://localhost:" + listener.getLocalPort());
+        }
+
+        @Override
+        public void close() throws IOException {
+            listener.close();
         }
     }
 }
